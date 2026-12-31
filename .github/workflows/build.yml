@@ -2,6 +2,7 @@ name: "Build kernels"
 
 env:
   OUT_DIR: "${{ github.workspace }}/out"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 on:
   workflow_dispatch:
@@ -15,17 +16,18 @@ jobs:
       builddate: ${{ steps.generate-builddate.outputs.builddate }}
     steps:
       - name: "😄 Checkout"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: "😆 Generate Matrix"
         id: generate-matrix
         run: |
-          echo "repos<<EOF" >> $GITHUB_OUTPUT
-          jq -s '[.[][]]' repos/repos*.json >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          echo "repos<<EOF" >> "$GITHUB_OUTPUT"
+          jq -s '[.[][]]' repos/repos*.json >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
       - name: "⏰ Set builddate"
         id: generate-builddate
-        run: echo "builddate=$(date +'%Y%m%d')" >> $GITHUB_OUTPUT
+        run: echo "builddate=$(date +'%Y%m%d')" >> "$GITHUB_OUTPUT"
 
   Build-Kernel:
     name: "🐎 Build kernel"
@@ -39,14 +41,12 @@ jobs:
         repos: ${{ fromJSON(needs.Set-repos.outputs.repos) }}
     env:
       WORKSPACE: ${{ github.workspace }}
-
       builddate: "${{ needs.Set-repos.outputs.builddate }}"
 
       KERNEL_NAME: ${{ matrix.repos.kernelSource.name }}
       KERNEL_REPO: ${{ matrix.repos.kernelSource.repo }}
       KERNEL_BRANCH: ${{ matrix.repos.kernelSource.branch }}
       KERNEL_DEVICE: ${{ matrix.repos.kernelSource.device }}
-
       DEFCONFIG_NAME: ${{ matrix.repos.kernelSource.defconfig }}
 
       withKernelSU: ${{ matrix.repos.kernelSU.withKernelSU }}
@@ -57,89 +57,110 @@ jobs:
     steps:
       - name: "⭐ Install prerequisites"
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi libssl-dev libfl-dev
-          sudo apt-get install -y curl git ftp lftp wget libarchive-tools ccache python3 python3-dev python-is-python3
-          sudo apt-get install -y zip unzip tar gzip bzip2 rar unrar
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            curl git wget libarchive-tools ccache python3 zip unzip tar gzip bzip2
 
-      - name: "🚄 Create cache key from `repos`"
-        if: ${{ env.ccache == 'true' }}
-        id: ccache_key
+      - name: "🔑 Generate Cache Keys"
+        id: cache_keys
+        env:
+          TOOLCHAINS_JSON: "${{ toJSON(matrix.repos.toolchains) }}"
+          REPOS_JSON: "${{ toJSON(matrix.repos) }}"
         run: |
-          ccache -o compression=false -o cache_dir=$HOME/.ccache
-          echo "CACHE_KEY=$(echo -n '${{ toJSON(matrix.repos) }}' | base64 -w 0 | cut -c -48)" >> $GITHUB_OUTPUT
+          TOOLCHAIN_HASH=$(echo -n "$TOOLCHAINS_JSON" | sha256sum | cut -c -16)
+          CCACHE_HASH=$(echo -n "$REPOS_JSON" | sha256sum | cut -c -16)
+          TOOLCHAIN_DIRS=$(echo "$TOOLCHAINS_JSON" | jq -r '.[].name' | sed "s|^|$WORKSPACE/|" | tr '\n' ' ')
+          echo "TOOLCHAIN_HASH=$TOOLCHAIN_HASH" >> "$GITHUB_OUTPUT"
+          echo "CCACHE_HASH=$CCACHE_HASH" >> "$GITHUB_OUTPUT"
+          echo "TOOLCHAIN_DIRS=$TOOLCHAIN_DIRS" >> "$GITHUB_OUTPUT"
 
-      - name: "🚅 Cache ccache files"
-        if: ${{ env.ccache == 'true' }}
-        uses: actions/cache@v4
+      - name: "🧰 Cache Toolchains (Clang/GCC)"
+        id: cache-toolchains
+        uses: actions/cache@v5
         with:
-          path: |
-            ~/.ccache
-            ${{ env.OUT_DIR }}
-          key: ccache-${{ env.KERNEL_NAME }}-${{ steps.ccache_key.outputs.CACHE_KEY }}-${{ env.builddate }}
-          restore-keys: |
-            ccache-${{ env.KERNEL_NAME }}-${{ steps.ccache_key.outputs.CACHE_KEY }}-${{ env.builddate }}
+          path: ${{ steps.cache_keys.outputs.TOOLCHAIN_DIRS }}
+          key: toolchains-${{ runner.os }}-${{ steps.cache_keys.outputs.TOOLCHAIN_HASH }}
 
-      - name: "⏰ Setup Anykernel3"
+      - name: "🚄 Cache ccache files"
+        if: ${{ env.ccache == 'true' }}
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.KERNEL_DEVICE }}-${{ steps.cache_keys.outputs.CCACHE_HASH }}-${{ env.builddate }}
+          restore-keys: |
+            ccache-${{ env.KERNEL_DEVICE }}-${{ steps.cache_keys.outputs.CCACHE_HASH }}-
+            ccache-${{ env.KERNEL_DEVICE }}-
+
+      - name: "⏰ Setup AnyKernel3"
+        if: ${{ env.useAnykernel == 'true' }}
         env:
           params: "${{ toJSON(matrix.repos.AnyKernel3) }}"
         run: |
-          ANYKERNEL_REPO=$(echo $params | jq -r ".repo")
-          ANYKERNEL_BRANCH=$(echo $params | jq -r ".branch")
-          git clone --recursive --depth=1 -j $(nproc) --branch $ANYKERNEL_BRANCH $ANYKERNEL_REPO AnyKernel3
-
-          echo "🤔 Setup Anykernel3 => ($ANYKERNEL_REPO)"
+          ANYKERNEL_REPO=$(echo "$params" | jq -r ".repo")
+          ANYKERNEL_BRANCH=$(echo "$params" | jq -r ".branch")
+          echo "🤔 Setup AnyKernel3 => ($ANYKERNEL_REPO)"
+          git clone --recursive --depth=1 -j "$(nproc)" --branch "$ANYKERNEL_BRANCH" "$ANYKERNEL_REPO" AnyKernel3
 
       - name: "🌟 Clone kernel source => (${{ env.KERNEL_REPO }})"
         run: |
-          git clone --recursive --depth=1 -j $(nproc) --branch $KERNEL_BRANCH $KERNEL_REPO $KERNEL_NAME
-
           echo "🤔 Clone kernel source => ($KERNEL_REPO)"
+          git clone --recursive --depth=1 -j "$(nproc)" --branch "$KERNEL_BRANCH" "$KERNEL_REPO" "$KERNEL_NAME"
 
-      - name: "💫 Get toolchains"
+      - name: "💫 Get or Restore Toolchains"
         env:
           toolchains: "${{ toJSON(matrix.repos.toolchains) }}"
+          CACHE_HIT: "${{ steps.cache-toolchains.outputs.cache-hit }}"
         run: |
-          toolchains_num="$(echo $toolchains | jq 'length')"
-          echo "🤔 There is $toolchains_num defined toolchains."
-          for ((i=0;i<toolchains_num;i++)); do
-            toolchain_name=$(echo $toolchains | jq -r ".[$i].name")
-            # Github
-            toolchain_repo=$(echo $toolchains | jq -r ".[$i].repo")
-            toolchain_branch=$(echo $toolchains | jq -r ".[$i].branch")
-            # From archive
-            toolchain_url=$(echo $toolchains | jq -r ".[$i].url")
-            
-            echo $toolchain_url
-            if [ -z "${toolchain_url:-}" ] || [ "$toolchain_url" = "null" ];  then
-              git clone --recursive --depth=1 -j $(nproc) --branch $toolchain_branch $toolchain_repo $toolchain_name
-              echo "🤔 Clone $toolchain_name => ($toolchain_repo)"
+          toolchains_num="$(echo "$toolchains" | jq 'length')"
+          echo "🤔 Defined toolchains: $toolchains_num (Cache hit: ${CACHE_HIT:-false})"
+
+          for ((i=0; i<toolchains_num; i++)); do
+            toolchain_name=$(echo "$toolchains" | jq -r ".[$i].name")
+            toolchain_repo=$(echo "$toolchains" | jq -r ".[$i].repo")
+            toolchain_branch=$(echo "$toolchains" | jq -r ".[$i].branch")
+            toolchain_url=$(echo "$toolchains" | jq -r ".[$i].url")
+
+            if [ ! -d "$WORKSPACE/$toolchain_name" ] || [ -z "$(ls -A "$WORKSPACE/$toolchain_name" 2>/dev/null)" ]; then
+              mkdir -p "$WORKSPACE/$toolchain_name"
+              if [ -z "${toolchain_url:-}" ] || [ "$toolchain_url" = "null" ]; then
+                echo "🤔 Cloning $toolchain_name => ($toolchain_repo)"
+                git clone --recursive --depth=1 -j "$(nproc)" --branch "$toolchain_branch" "$toolchain_repo" "$WORKSPACE/$toolchain_name"
+              else
+                echo "🤔 Downloading $toolchain_name => ($toolchain_url)"
+                filename="${toolchain_url##*/}"
+                if ! wget -q "$toolchain_url" -O "$filename"; then
+                  if [[ "$toolchain_url" == *"android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/"* ]]; then
+                    echo "⚠️ Gitiles archive returned error, falling back to git sparse-checkout..."
+                    branch_part=$(echo "$toolchain_url" | sed -E 's|.*/\+archive/refs/(heads|tags)/([^/]+)/.*|\2|')
+                    folder_part="${filename%.tar.gz}"
+                    git clone --depth=1 --filter=blob:none --sparse -b "$branch_part" \
+                      https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang-sparse-tmp
+                    git -C clang-sparse-tmp sparse-checkout set "$folder_part"
+                    mv "clang-sparse-tmp/$folder_part"/* "$WORKSPACE/$toolchain_name/"
+                    rm -rf clang-sparse-tmp
+                  else
+                    echo "❌ Failed to download $toolchain_url"
+                    exit 1
+                  fi
+                else
+                  case "$filename" in
+                    *.zip) unzip -q -d "$WORKSPACE/$toolchain_name" "$filename" ;;
+                    *.tar) tar xf "$filename" -C "$WORKSPACE/$toolchain_name" ;;
+                    *.tar.gz|*.tgz) tar zxf "$filename" -C "$WORKSPACE/$toolchain_name" ;;
+                    *) echo "unknown file type: $filename" && exit 1 ;;
+                  esac
+                  rm -f "$filename"
+                fi
+              fi
             else
-              wget "$toolchain_url"
-              filename="${toolchain_url##*/}"
-              mkdir -p $toolchain_name
-              case "$filename" in
-                *.zip)
-                  unzip -d $toolchain_name "$filename"
-                  ;;
-                *.tar)
-                  tar xvf "$filename" -C $toolchain_name
-                  ;;
-                *.tar.gz)
-                  tar zxvf "$filename" -C $toolchain_name
-                  ;;
-                *.rar)
-                  unrar x "$filename" $toolchain_name
-                  ;;
-                *)
-                  echo "unknown file type: $filename"
-                  ;;
-              esac
-              rm $filename
+              echo "✅ Using cached toolchain: $toolchain_name"
             fi
 
             jq -r ".[$i].binPath[] | tostring" <<< "$toolchains" | while read -r bin_path; do
-              echo "$WORKSPACE/$toolchain_name/$bin_path" >> $GITHUB_PATH
+              clean_path="${bin_path#./}"
+              echo "$WORKSPACE/$toolchain_name/$clean_path" >> "$GITHUB_PATH"
             done
           done
 
@@ -147,44 +168,45 @@ jobs:
         id: generate-args
         env:
           params: "${{ toJSON(matrix.repos.params) }}"
-          THREAD: $(nproc --all)
         run: |
-          echo "🤔 PATH Variable: $PATH"
-
-          ARCH=$(echo $params | jq -r ".ARCH")
-          CC=$(echo $params | jq -r ".CC")
-
-          args="-j${{ env.THREAD }}"
-          if [ -n "${{ env.OUT_DIR }}" ]; then
-            mkdir -p ${{ env.OUT_DIR }} && args="$args O=${{ env.OUT_DIR }}"
+          if [ "${{ env.ccache }}" = "true" ]; then
+            ccache -o compression=false -o cache_dir="$HOME/.ccache" -M 2G
           fi
-          if [ -n "$ARCH" ]; then
+
+          ARCH=$(echo "$params" | jq -r ".ARCH")
+          CC=$(echo "$params" | jq -r ".CC")
+          THREAD=$(nproc --all)
+
+          mkdir -p "$OUT_DIR"
+          args="-j${THREAD} O=${OUT_DIR}"
+
+          if [ -n "$ARCH" ] && [ "$ARCH" != "null" ]; then
             args="$args ARCH=$ARCH"
           fi
-          if [ -n "$CC" ]; then
 
+          if [ -n "$CC" ] && [ "$CC" != "null" ]; then
             if [[ "$CC" == *"/"* ]]; then
-              CC=${{ env.WORKSPACE }}/$CC
+              CC="$WORKSPACE/$CC"
             fi
-
-            if [ ${{ env.ccache }} = true ]; then
+            if [ "${{ env.ccache }}" = "true" ]; then
               args="$args CC=\"ccache $CC\""
             else
               args="$args CC=$CC"
             fi
           fi
+
           while read -r externalCommand; do
             key=$(echo "$externalCommand" | cut -d= -f1)
-            value=$(echo "$externalCommand" | cut -d= -f2)
+            value=$(echo "$externalCommand" | cut -d= -f2-)
             if [[ "$value" == *"/"* ]]; then
-              value="${{ env.WORKSPACE }}/$value"
+              value="$WORKSPACE/$value"
             fi
             args="$args $key=$value"
           done < <(jq -r '.externalCommand | to_entries[] | "\(.key)=\(.value)"' <<< "$params")
-        
-          echo "🤔 $args"
-          echo "ARCH=$ARCH" >> $GITHUB_OUTPUT
-          echo "args=$args" >> $GITHUB_OUTPUT
+
+          echo "🤔 Args: $args"
+          echo "ARCH=$ARCH" >> "$GITHUB_OUTPUT"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
 
       - name: "😋 Update KernelSU"
         working-directory: ${{ env.KERNEL_NAME }}
@@ -192,92 +214,57 @@ jobs:
           arch: ${{ steps.generate-args.outputs.ARCH }}
         if: ${{ env.withKernelSU == 'true' }}
         run: |
-          if [ -d "./KernelSU" ]; then
-            rm -rf "./KernelSU"
-          fi
-          if [ -d "./drivers/kernelsu" ]; then
-            rm -rf "./drivers/kernelsu"
-          fi
+          rm -rf ./KernelSU ./drivers/kernelsu
 
           case "${{ env.kernelSUFork }}" in
-          "KernelSU")
-            echo "Installing KernelSU..."
-            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
-          ;;
-          "KernelSU-Next")
-            echo "Installing KernelSU Next..."
-            curl -LSs "https://raw.githubusercontent.com/rifsxd/KernelSU-Next/next/kernel/setup.sh" | bash -
-          ;;
-          "KernelSU-Next-SuSFS")
-            echo "Installing KernelSU Next with SuSFS..."
-            curl -LSs "https://raw.githubusercontent.com/rifsxd/KernelSU-Next/next-susfs/kernel/setup.sh" | bash -s next-susfs
-          ;;
-          *)
-            echo "Installing default KernelSU version..."
-            curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s main
-          ;;
+            "KernelSU")
+              curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -
+              ;;
+            "KernelSU-Next")
+              curl -LSs "https://raw.githubusercontent.com/rifsxd/KernelSU-Next/next/kernel/setup.sh" | bash -
+              ;;
+            "KernelSU-Next-SuSFS")
+              curl -LSs "https://raw.githubusercontent.com/rifsxd/KernelSU-Next/next-susfs/kernel/setup.sh" | bash -s next-susfs
+              ;;
+            *)
+              curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s main
+              ;;
           esac
 
-          echo -e "CONFIG_KPROBES=y" >> arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
-          echo -e "CONFIG_HAVE_KPROBES=y" >> arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
-          echo -e "CONFIG_KPROBE_EVENTS=y" >> arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
-
-          cat arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
+          DEFCONFIG_FILE="arch/${arch}/configs/${DEFCONFIG_NAME}"
+          {
+            echo "CONFIG_KPROBES=y"
+            echo "CONFIG_HAVE_KPROBES=y"
+            echo "CONFIG_KPROBE_EVENTS=y"
+          } >> "$DEFCONFIG_FILE"
 
       - name: "👍 Make defconfig"
         working-directory: ${{ env.KERNEL_NAME }}
         env:
           args: ${{ steps.generate-args.outputs.args }}
-          arch: ${{ steps.generate-args.outputs.ARCH }}
-        run: |
-          echo "PATH Variable: $PATH"
-          make ${{ env.args }} ${{ env.DEFCONFIG_NAME }}
+        run: eval make $args "$DEFCONFIG_NAME"
 
       - name: "🎶 Build kernel"
         working-directory: ${{ env.KERNEL_NAME }}
         env:
           args: ${{ steps.generate-args.outputs.args }}
         run: |
-          echo "PATH Variable: $PATH"
-          make ${{ env.args }}
+          eval make $args
+          if [ "${{ env.ccache }}" = "true" ]; then
+            ccache -s
+          fi
 
-      - name: "💛 Upload Image"
-        uses: actions/upload-artifact@v4
+      - name: "📦 Collect & Upload Boot Artifacts"
+        uses: actions/upload-artifact@v5
         env:
           arch: ${{ steps.generate-args.outputs.ARCH }}
         with:
-          name: Image-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}-${{ env.builddate }}
-          path: ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: "💙 Upload Image.gz"
-        uses: actions/upload-artifact@v4
-        env:
-          arch: ${{ steps.generate-args.outputs.ARCH }}
-        with:
-          name: Image.gz-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}-${{ env.builddate }}
-          path: ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image.gz
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: "💜 Upload dtb"
-        uses: actions/upload-artifact@v4
-        env:
-          arch: ${{ steps.generate-args.outputs.ARCH }}
-        with:
-          name: dtb-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}-${{ env.builddate }}
-          path: ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtb
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: "❤️ Upload dtbo.img"
-        uses: actions/upload-artifact@v4
-        env:
-          arch: ${{ steps.generate-args.outputs.ARCH }}
-        with:
-          name: dtbo.img-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}-${{ env.builddate }}
-          path: ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtbo.img
+          name: boot-artifacts-${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}-${{ env.builddate }}
+          path: |
+            ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image
+            ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image.gz
+            ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtb
+            ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtbo.img
           if-no-files-found: ignore
           retention-days: 7
 
@@ -285,34 +272,27 @@ jobs:
         if: ${{ env.useAnykernel == 'true' }}
         env:
           arch: ${{ steps.generate-args.outputs.ARCH }}
-          anykernel: "${{ env.WORKSPACE }}/${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}_${{ env.builddate }}"
+          ZIP_NAME: "${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}_${{ env.builddate }}.zip"
         run: |
-          ls -al
+          BOOT_OUT="$OUT_DIR/arch/$arch/boot"
+          for file in Image Image.gz Image.gz-dtb dtb dtbo dtbo.img; do
+            if [ -e "$BOOT_OUT/$file" ]; then
+              cp -f "$BOOT_OUT/$file" ./AnyKernel3/
+            fi
+          done
 
-          if [ -e "${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image" ]; then
-            cp -f ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image ./AnyKernel3/
-          fi
-          if [ -e "${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image.gz" ]; then
-            cp -f ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image.gz ./AnyKernel3/
-          fi
-          if [ -e "${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtbo" ]; then
-            cp -f ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtbo ./AnyKernel3/
-          fi
-          if [ -e "${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtbo.img" ]; then
-            cp -f ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/dtbo.img ./AnyKernel3/
-          fi
+          cd AnyKernel3
+          zip -q -r "$WORKSPACE/$ZIP_NAME" . -x ".git*"
 
-          cd AnyKernel3/
-          zip -q -r "${{ env.anykernel }}.zip" *
-
-      - name: "💾 Upload AnyKernel3 image => (${{ env.builddate }})"
-        uses: actions/upload-artifact@v4
+      - name: "💾 Upload AnyKernel3 ZIP"
+        uses: actions/upload-artifact@v5
         if: ${{ env.useAnykernel == 'true' }}
         with:
           name: "${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}_${{ env.builddate }}"
-          path: AnyKernel3/*
+          path: "${{ env.WORKSPACE }}/${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}_${{ env.builddate }}.zip"
+          retention-days: 7
 
-      - name: 🧧 Create GitHub Release => (${{ env.builddate }})
+      - name: "🧧 Create GitHub Release"
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         if: ${{ env.useAnykernel == 'true' && env.release == 'true' }}
