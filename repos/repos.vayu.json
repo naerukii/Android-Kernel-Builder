@@ -3,7 +3,7 @@
     "kernelSource": {
       "name": "Lineage-Kernel",
       "repo": "https://github.com/naerukii/android_kernel_xiaomi_sm8150",
-      "branch": "staging",
+      "branch": "slmk",
       "device": "vayu",
       "defconfig": "vayu_defconfig"
     },
